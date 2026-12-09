@@ -35,6 +35,19 @@ fn pending_open_limit(max: usize) -> usize {
     max.min(PENDING_OPEN_LIMIT)
 }
 
+// Errors where the server or network dropped the connection while it was opening.
+// The same failure surfaces with different kinds depending on when and how it was seen.
+fn is_retriable_open_error(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::UnexpectedEof
+    )
+}
+
 // Cancels a background connection open when the pool drops its queued future.
 #[cfg(not(feature = "async_std"))]
 struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
@@ -438,9 +451,12 @@ impl Pool {
 
             match result {
                 Err(Error::Io(ref err)) => {
-                    if err.kind() == ErrorKind::BrokenPipe
-                        || err.kind() == ErrorKind::ConnectionRefused
-                    {
+                    if is_retriable_open_error(err.kind()) {
+                        // Nobody can use the connection once the pool is gone.
+                        if pool.inner().upgrade().is_none() {
+                            return result;
+                        }
+
                         if attempt >= max_attempts {
                             error!(
                                 "Failed to connect to ClickHouse after {} attempts: {}",
@@ -656,7 +672,7 @@ mod test {
         Block, ClientHandle, Options,
     };
 
-    use super::{Pool, PoolBinding};
+    use super::{Pool, PoolBinding, WeakPool};
     use url::Url;
 
     struct CountWake {
@@ -1430,5 +1446,64 @@ mod test {
         assert_eq!(pool.inner.conn_count(), pool_max);
         assert_eq!(pool.inner.pending_open_count(), 0);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_new_connection_retries_reset_during_hello() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let server_accepts = accepts.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                server_accepts.fetch_add(1, Ordering::SeqCst);
+                // Wait for the client hello, then reset the connection instead of answering.
+                let mut buf = [0_u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                #[allow(deprecated)]
+                stream.set_linger(Some(Duration::ZERO)).unwrap();
+                drop(stream);
+            }
+        });
+
+        let send_retries = 2;
+        let options = Options::from_str(&format!("tcp://{}", addr))
+            .unwrap()
+            .pool_min(0)
+            .pool_max(1)
+            .connection_timeout(Duration::from_secs(5))
+            .send_retries(send_retries)
+            .retry_timeout(Duration::from_millis(10));
+        let pool = Pool::new(options);
+
+        let result = tokio::time::timeout(Duration::from_secs(10), pool.new_connection())
+            .await
+            .expect("open should give up after the retry budget");
+
+        assert!(result.is_err());
+        assert_eq!(accepts.load(Ordering::SeqCst), send_retries + 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_retry_open_stops_when_pool_is_dropped() {
+        let pool = Pool::new(Options::default().pool_min(0).pool_max(1));
+        let source = pool.options.clone();
+        let weak = WeakPool::new(&pool);
+        drop(pool);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            Pool::retry_open(source, weak, 3, Duration::from_secs(5)),
+        )
+        .await
+        .expect("a dropped pool should not wait between retries");
+
+        match result {
+            Err(Error::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted),
+            other => panic!("expected a pool-dropped error, got {:?}", other.map(|_| ())),
+        }
     }
 }

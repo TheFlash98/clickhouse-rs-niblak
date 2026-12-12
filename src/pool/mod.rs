@@ -37,7 +37,7 @@ fn pending_open_limit(max: usize) -> usize {
 
 // Errors where the server or network dropped the connection while it was opening.
 // The same failure surfaces with different kinds depending on when and how it was seen.
-fn is_retriable_open_error(kind: ErrorKind) -> bool {
+pub(crate) fn is_retriable_open_error(kind: ErrorKind) -> bool {
     matches!(
         kind,
         ErrorKind::BrokenPipe
@@ -1448,8 +1448,12 @@ mod test {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn test_new_connection_retries_reset_during_hello() {
+    // Accepts connections, reads the client hello, then resets instead of answering.
+    async fn reset_after_hello_server() -> (
+        std::net::SocketAddr,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
         use tokio::io::AsyncReadExt;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1459,7 +1463,6 @@ mod test {
         let server = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 server_accepts.fetch_add(1, Ordering::SeqCst);
-                // Wait for the client hello, then reset the connection instead of answering.
                 let mut buf = [0_u8; 1024];
                 let _ = stream.read(&mut buf).await;
                 #[allow(deprecated)]
@@ -1467,23 +1470,95 @@ mod test {
                 drop(stream);
             }
         });
+        (addr, accepts, server)
+    }
 
-        let send_retries = 2;
+    fn reset_test_pool(
+        addr: std::net::SocketAddr,
+        send_retries: usize,
+        retry_timeout: Duration,
+    ) -> Pool {
         let options = Options::from_str(&format!("tcp://{}", addr))
             .unwrap()
             .pool_min(0)
             .pool_max(1)
             .connection_timeout(Duration::from_secs(5))
             .send_retries(send_retries)
-            .retry_timeout(Duration::from_millis(10));
-        let pool = Pool::new(options);
+            .retry_timeout(retry_timeout);
+        Pool::new(options)
+    }
+
+    fn assert_connection_reset<T>(result: Result<T>) {
+        match result {
+            Err(Error::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset),
+            Err(other) => panic!("expected a connection reset, got {:?}", other),
+            Ok(_) => panic!("expected a connection reset, got a connection"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_new_connection_retries_reset_during_hello() {
+        let (addr, accepts, server) = reset_after_hello_server().await;
+        let send_retries = 2;
+        let pool = reset_test_pool(addr, send_retries, Duration::from_millis(10));
 
         let result = tokio::time::timeout(Duration::from_secs(10), pool.new_connection())
             .await
             .expect("open should give up after the retry budget");
 
-        assert!(result.is_err());
+        assert_connection_reset(result);
         assert_eq!(accepts.load(Ordering::SeqCst), send_retries + 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_check_connection_uses_one_open_retry_budget() {
+        let (addr, accepts, server) = reset_after_hello_server().await;
+        let send_retries = 2;
+        let pool = reset_test_pool(addr, send_retries, Duration::from_millis(10));
+
+        // The peer of this handle is already closed, so the pre-query ping fails.
+        let mut handle = synthetic_idle_client(&pool).await;
+        handle.context.options = pool.options.clone();
+        handle.pool = PoolBinding::Attached(pool.clone());
+
+        let result = tokio::time::timeout(Duration::from_secs(10), handle.check_connection())
+            .await
+            .expect("recovery should give up after the retry budget");
+
+        assert_connection_reset(result);
+        // Only the pool's open loop retries. Without this, retry_guard repeats the whole
+        // open loop and makes (send_retries + 1)^2 attempts.
+        assert_eq!(accepts.load(Ordering::SeqCst), send_retries + 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_open_stops_when_live_pool_is_dropped_during_retry_sleep() {
+        let (addr, accepts, server) = reset_after_hello_server().await;
+        let retry_timeout = Duration::from_millis(500);
+        let pool = reset_test_pool(addr, 3, retry_timeout);
+
+        let waiter = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.get_handle().await.map(|_| ()) }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while accepts.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the first open should reach the server");
+        // Let the reset reach the client so the open is sleeping before its retry.
+        tokio::time::sleep(retry_timeout / 5).await;
+
+        waiter.abort();
+        let _ = waiter.await;
+        drop(pool);
+        tokio::time::sleep(retry_timeout * 3).await;
+
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
         server.abort();
     }
 
